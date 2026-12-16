@@ -411,9 +411,6 @@ async def webhook(request: Request):
 
     amount = extract_amount(text)
 
-    # اگر پیام مبلغ معتبر نداشته باشد،
-    # نام ارسال‌شده توسط صاحب کارت ذخیره می‌شود.
-
     if amount is None:
 
         bank_keywords = (
@@ -461,9 +458,6 @@ async def webhook(request: Request):
         )
         return {"ok": True}
 
-    # ابتدا نام داخل پیامک بررسی می‌شود.
-    # در صورت نبودن، نام ذخیره‌شده استفاده می‌شود.
-
     name = extract_name(text)
 
     if not name:
@@ -483,12 +477,8 @@ async def webhook(request: Request):
     report = (
         "💰 گزارش واریزی جدید\n\n"
         f"نام واریزکننده : {name}\n"
-        f"مبلغ : {format_amount(amount)} تومان\n"
         f"تاریخ : {date}"
     )
-
-    # ابتدا ارسال به گروه انجام می‌شود.
-    # فقط بعد از ارسال موفق، نام ذخیره‌شده پاک می‌شود.
 
     await send_text(GROUP_ID, report)
 
