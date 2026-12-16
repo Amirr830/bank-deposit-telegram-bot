@@ -7,22 +7,84 @@ from datetime import datetime, timedelta, timezone
 import httpx
 from fastapi import FastAPI, Request, HTTPException
 
+
+# =========================
+# تنظیمات
+# =========================
+
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 OWNER_ID = os.getenv("OWNER_ID", "")
 GROUP_ID = os.getenv("GROUP_ID", "")
-SERVICE_URL = os.getenv("SERVICE_URL", "").rstrip("/")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+SERVICE_URL = os.getenv("SERVICE_URL", "")
 DB_PATH = os.getenv("DB_PATH", "bot.db")
+
+IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
 
 app = FastAPI()
 
 
-IRAN_TZ = timezone(timedelta(hours=3, minutes=30))
+# =========================
+# دیتابیس
+# =========================
 
-PERSIAN_DIGITS = str.maketrans(
-    "0123456789",
-    "۰۱۲۳۴۵۶۷۸۹"
-)
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS processed (
+            update_id INTEGER PRIMARY KEY
+        )
+    """)
+    conn.commit()
+    return conn
+
+
+def initialize():
+    conn = db()
+
+    row = conn.execute(
+        "SELECT value FROM settings WHERE key = 'started_at'"
+    ).fetchone()
+
+    if not row:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?)",
+            ("started_at", datetime.now(IRAN_TZ).isoformat())
+        )
+
+    conn.commit()
+    conn.close()
+
+
+def active():
+    conn = db()
+
+    row = conn.execute(
+        "SELECT value FROM settings WHERE key = 'started_at'"
+    ).fetchone()
+
+    conn.close()
+
+    if not row:
+        return False
+
+    started_at = datetime.fromisoformat(row[0])
+    now = datetime.now(IRAN_TZ)
+
+    return now <= started_at + timedelta(days=7)
+
+
+# =========================
+# تبدیل تاریخ میلادی به شمسی
+# =========================
+
+PERSIAN_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 
 PERSIAN_MONTHS = [
     "فروردین",
@@ -40,140 +102,51 @@ PERSIAN_MONTHS = [
 ]
 
 
-def db():
-    conn = sqlite3.connect(DB_PATH)
-
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        )
-    """)
-
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS processed (
-            update_id INTEGER PRIMARY KEY
-        )
-    """)
-
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS pending_names (
-            user_id TEXT PRIMARY KEY,
-            name TEXT NOT NULL
-        )
-    """)
-
-    return conn
-
-
-def initialize():
-    conn = db()
-
-    row = conn.execute(
-        "SELECT value FROM settings WHERE key='started_at'"
-    ).fetchone()
-
-    if not row:
-        now = datetime.now(timezone.utc).isoformat()
-
-        conn.execute(
-            "INSERT INTO settings VALUES ('started_at', ?)",
-            (now,)
-        )
-
-        conn.commit()
-
-    conn.close()
-
-
-def active():
-    conn = db()
-
-    row = conn.execute(
-        "SELECT value FROM settings WHERE key='started_at'"
-    ).fetchone()
-
-    conn.close()
-
-    if not row:
-        return False
-
-    started = datetime.fromisoformat(row[0])
-
-    return datetime.now(timezone.utc) < (
-        started + timedelta(days=7)
-    )
-
-
-def normalize_digits(text):
-    table = str.maketrans(
-        "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩",
-        "01234567890123456789"
-    )
-
-    return text.translate(table)
-
-
-def persian_digits(text):
-    return str(text).translate(PERSIAN_DIGITS)
-
-
-def format_amount(amount):
-    formatted = f"{amount:,}".replace(",", "٬")
-
-    return persian_digits(formatted)
+def persian_digits(value):
+    return str(value).translate(PERSIAN_DIGITS)
 
 
 def gregorian_to_jalali(gy, gm, gd):
-
-    g_month_days = [
-        31, 28, 31, 30, 31, 30,
-        31, 31, 30, 31, 30, 31
+    g_d_m = [
+        0, 31, 59, 90, 120, 151,
+        181, 212, 243, 273, 304, 334
     ]
 
-    gy2 = gy - 1600
-    gm2 = gm - 1
-    gd2 = gd - 1
+    if gy > 1600:
+        jy = 979
+        gy -= 1600
+    else:
+        jy = 0
+        gy -= 621
 
-    g_day_no = (
-        365 * gy2
+    gy2 = gy + 1 if gm > 2 else gy
+
+    days = (
+        365 * gy
         + (gy2 + 3) // 4
         - (gy2 + 99) // 100
         + (gy2 + 399) // 400
+        - 80
+        + gd
+        + g_d_m[gm - 1]
     )
 
-    for i in range(gm2):
-        g_day_no += g_month_days[i]
+    jy += 33 * (days // 12053)
+    days %= 12053
 
-    if gm2 > 1 and (
-        gy % 4 == 0
-        and (gy % 100 != 0 or gy % 400 == 0)
-    ):
-        g_day_no += 1
+    jy += 4 * (days // 1461)
+    days %= 1461
 
-    g_day_no += gd2
+    if days > 365:
+        jy += (days - 1) // 365
+        days = (days - 1) % 365
 
-    j_day_no = g_day_no - 79
-
-    j_np = j_day_no // 12053
-
-    j_day_no %= 12053
-
-    jy = 979 + 33 * j_np + 4 * (j_day_no // 1461)
-
-    j_day_no %= 1461
-
-    if j_day_no >= 366:
-        jy += (j_day_no - 1) // 365
-        j_day_no = (j_day_no - 1) % 365
-
-    if j_day_no < 186:
-        jm = 1 + j_day_no // 31
-        jd = 1 + j_day_no % 31
-
+    if days < 186:
+        jm = 1 + days // 31
+        jd = 1 + days % 31
     else:
-        jm = 7 + (j_day_no - 186) // 30
-        jd = 1 + (j_day_no - 186) % 30
+        jm = 7 + (days - 186) // 30
+        jd = 1 + (days - 186) % 30
 
     return jy, jm, jd
 
@@ -187,116 +160,35 @@ def persian_date():
         now.day
     )
 
-    day = persian_digits(jd)
-    year = persian_digits(jy)
+    month_name = PERSIAN_MONTHS[jm - 1]
 
-    month = PERSIAN_MONTHS[jm - 1]
-
-    return f"{day} {month} {year}"
-
-
-def extract_amount(text):
-    text = normalize_digits(text)
-
-    pattern = (
-        r"(?:مبلغ|واریز|واریزی)"
-        r"\s*[:：]?\s*"
-        r"([\d,٬.]+)"
-        r"\s*(ریال|تومان)"
+    return (
+        f"{persian_digits(jd)} "
+        f"{month_name} "
+        f"{persian_digits(jy)}"
     )
 
-    match = re.search(pattern, text)
 
-    if not match:
-        return None
+# =========================
+# ابزارهای تلگرام
+# =========================
 
-    raw = re.sub(r"[,٬.]", "", match.group(1))
-
-    amount = int(raw)
-
-    unit = match.group(2)
-
-    if unit == "ریال":
-        amount = amount // 10
-
-    return amount
-
-
-def extract_name(text):
-    patterns = [
-        r"(?:نام واریزکننده|نام پرداخت‌کننده|واریزکننده)"
-        r"\s*[:：]\s*([^\r\n،]+)"
-    ]
-
-    for pattern in patterns:
-        match = re.search(pattern, text)
-
-        if match:
-            name = match.group(1).strip()
-
-            if name:
-                return name
-
-    return None
-
-
-def save_pending_name(user_id, name):
-    conn = db()
-
-    conn.execute(
-        """
-        INSERT OR REPLACE INTO pending_names (user_id, name)
-        VALUES (?, ?)
-        """,
-        (user_id, name)
-    )
-
-    conn.commit()
-    conn.close()
-
-
-def get_pending_name(user_id):
-    conn = db()
-
-    row = conn.execute(
-        "SELECT name FROM pending_names WHERE user_id=?",
-        (user_id,)
-    ).fetchone()
-
-    conn.close()
-
-    return row[0] if row else None
-
-
-def clear_pending_name(user_id):
-    conn = db()
-
-    conn.execute(
-        "DELETE FROM pending_names WHERE user_id=?",
-        (user_id,)
-    )
-
-    conn.commit()
-    conn.close()
-
-
-async def telegram(method, data):
+async def telegram(method, data=None):
     if not BOT_TOKEN:
-        return None
+        raise ValueError("BOT_TOKEN تنظیم نشده است.")
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
 
-    async with httpx.AsyncClient(timeout=20) as client:
-        response = await client.post(url, json=data)
-
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.post(url, json=data or {})
         response.raise_for_status()
 
         result = response.json()
 
-    if not result.get("ok"):
-        raise RuntimeError("Telegram API error")
+        if not result.get("ok"):
+            raise Exception(result.get("description", "Telegram API error"))
 
-    return result.get("result")
+        return result
 
 
 async def send_text(chat_id, text):
@@ -306,184 +198,161 @@ async def send_text(chat_id, text):
     })
 
 
+# =========================
+# استخراج نام واریزکننده
+# =========================
+
+def extract_name(text):
+    name = text.strip()
+
+    # حذف عبارت «نام واریزکننده :» از ابتدای پیام
+    name = re.sub(
+        r"^\s*نام\s*واریزکننده\s*[:：\-]?\s*",
+        "",
+        name,
+        flags=re.IGNORECASE
+    )
+
+    return name.strip()
+
+
+# =========================
+# ثبت وب‌هوک
+# =========================
+
 @app.on_event("startup")
 async def startup():
     initialize()
 
-    if BOT_TOKEN and SERVICE_URL and WEBHOOK_SECRET:
+    if BOT_TOKEN and SERVICE_URL:
         await telegram("setWebhook", {
-            "url": SERVICE_URL + "/telegram-webhook",
-            "secret_token": WEBHOOK_SECRET,
-            "allowed_updates": ["message"]
+            "url": f"{SERVICE_URL.rstrip('/')}/telegram-webhook",
+            "secret_token": WEBHOOK_SECRET
         })
 
 
+# =========================
+# مسیرهای اصلی
+# =========================
+
 @app.get("/")
 async def home():
-    return {
-        "status": "running",
-        "bot": "Bank Deposit Bot"
-    }
+    return {"status": "running"}
 
 
 @app.get("/health")
 async def health():
-    return {
-        "status": "ok",
-        "active": active()
-    }
+    return {"status": "ok"}
 
 
 @app.post("/telegram-webhook")
-async def webhook(request: Request):
+async def telegram_webhook(request: Request):
 
-    if request.headers.get(
-        "X-Telegram-Bot-Api-Secret-Token"
-    ) != WEBHOOK_SECRET:
-        raise HTTPException(
-            status_code=403,
-            detail="Forbidden"
+    if WEBHOOK_SECRET:
+        secret = request.headers.get(
+            "X-Telegram-Bot-Api-Secret-Token"
         )
+
+        if secret != WEBHOOK_SECRET:
+            raise HTTPException(
+                status_code=403,
+                detail="Invalid webhook secret"
+            )
 
     update = await request.json()
 
     update_id = update.get("update_id")
 
     if update_id is not None:
-
         conn = db()
 
-        exists = conn.execute(
-            "SELECT 1 FROM processed WHERE update_id=?",
-            (update_id,)
-        ).fetchone()
+        try:
+            conn.execute(
+                "INSERT INTO processed (update_id) VALUES (?)",
+                (update_id,)
+            )
+            conn.commit()
 
-        if exists:
+        except sqlite3.IntegrityError:
             conn.close()
             return {"ok": True}
 
-        conn.execute(
-            "INSERT INTO processed VALUES (?)",
-            (update_id,)
-        )
-
-        conn.commit()
         conn.close()
 
-    message = update.get("message", {})
+    message = update.get("message")
 
     if not message:
         return {"ok": True}
 
+    chat = message.get("chat", {})
     user = message.get("from", {})
 
-    user_id = str(user.get("id", ""))
+    chat_id = chat.get("id")
+    user_id = user.get("id")
 
-    chat_id = str(message.get("chat", {}).get("id", ""))
+    text = message.get("text", "").strip()
 
-    text = message.get("text") or message.get("caption") or ""
+    if not text:
+        return {"ok": True}
 
-    if text.startswith("/id"):
+    # فقط مالک ربات اجازه ارسال گزارش دارد
+    if str(user_id) != str(OWNER_ID):
+        return {"ok": True}
+
+    # دستور شروع
+    if text == "/start":
         await send_text(
             chat_id,
-            f"User ID: {user_id}\nChat ID: {chat_id}"
+            "سلام! 👋\n\n"
+            "برای ثبت گزارش، نام واریزکننده را ارسال کنید.\n\n"
+            "مثال:\n"
+            "نام واریزکننده : تست"
         )
         return {"ok": True}
 
-    if text.startswith("/start"):
+    # نمایش شناسه کاربر
+    if text == "/id":
         await send_text(
             chat_id,
-            "سلام! ربات دریافت گزارش واریزی فعال است.\n"
-            "ابتدا نام واریزکننده را برای من ارسال کنید.\n"
-            "سپس پیامک واریز را ارسال یا فوروارد کنید."
+            f"شناسه شما:\n{user_id}"
         )
         return {"ok": True}
 
-    if not OWNER_ID or user_id != OWNER_ID:
-        return {"ok": True}
-
+    # بررسی اعتبار هفت‌روزه
     if not active():
         await send_text(
             chat_id,
-            "مهلت هفت روزه ربات به پایان رسیده است."
+            "مهلت استفاده از ربات به پایان رسیده است."
         )
         return {"ok": True}
 
-    amount = extract_amount(text)
+    # استخراج نام
+    name = extract_name(text)
 
-    if amount is None:
-
-        bank_keywords = (
-            "مبلغ",
-            "واریز",
-            "واریزی",
-            "تومان",
-            "ریال"
-        )
-
-        if any(keyword in text for keyword in bank_keywords):
-            await send_text(
-                chat_id,
-                "مبلغ پیام قابل تشخیص نیست. لطفاً پیامک را بررسی کنید."
-            )
-            return {"ok": True}
-
-        name = text.strip()
-
-        if not name or name.startswith("/"):
-            return {"ok": True}
-
-        save_pending_name(user_id, name)
-
+    if not name:
         await send_text(
             chat_id,
-            f"نام واریزکننده ذخیره شد: {name}\n\n"
-            "حالا پیامک واریز را ارسال یا فوروارد کنید."
-        )
-
-        return {"ok": True}
-
-    if amount not in (690000, 323000):
-        await send_text(
-            chat_id,
-            "این پیام شامل یکی از دو مبلغ مجاز نیست "
-            "یا مبلغ آن قابل تشخیص نیست."
+            "لطفاً نام واریزکننده را وارد کنید."
         )
         return {"ok": True}
 
     if not GROUP_ID:
         await send_text(
             chat_id,
-            "گروه هنوز تنظیم نشده است."
+            "شناسه گروه تنظیم نشده است."
         )
         return {"ok": True}
 
-    name = extract_name(text)
-
-    if not name:
-        name = get_pending_name(user_id)
-
-    if not name:
-        await send_text(
-            chat_id,
-            "نام واریزکننده مشخص نیست.\n"
-            "ابتدا نام واریزکننده را برای من ارسال کنید، "
-            "سپس پیامک را دوباره بفرستید."
-        )
-        return {"ok": True}
-
-    date = persian_date()
-
+    # ساخت گزارش
     report = (
-        "💰 گزارش واریزی جدید\n\n"
         f"نام واریزکننده : {name}\n"
-        f"تاریخ : {date}"
+        f"تاریخ : {persian_date()}"
     )
 
+    # ارسال گزارش به گروه
     await send_text(GROUP_ID, report)
 
-    clear_pending_name(user_id)
-
+    # پیام تأیید به مالک
     await send_text(
         chat_id,
         "گزارش با موفقیت به گروه ارسال شد. ✅"
