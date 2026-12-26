@@ -235,7 +235,8 @@ async def startup():
 # مسیرهای اصلی
 # =========================
 
-@app.get("/")
+# پشتیبانی از GET و HEAD برای مانیتورینگ UptimeRobot
+@app.api_route("/", methods=["GET", "HEAD"])
 async def home():
     return {"status": "running"}
 
